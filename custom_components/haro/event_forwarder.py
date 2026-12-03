@@ -174,6 +174,9 @@ class HaroForwarder:
         self._overflow = overflow_log if overflow_log is not None else self._default_overflow_log()
         self._overflow_buffer: list[str] = []
         self._overflow_buffer_bytes = 0
+        self._overflow_inflight = 0
+        self._overflow_inflight_bytes = 0
+        self._refilling = False
         self._spilling = False
         self._dropping = False
         self._task: asyncio.Task[None] | None = None
@@ -279,7 +282,9 @@ class HaroForwarder:
                 self._append(payload)
 
     def _append(self, payload: StatePayload, *, logged: bool = False) -> None:
-        if self._overflow is not None and (len(self._queue) >= self.queue_limit or self._overflow_count()):
+        if self._overflow is not None and (
+            len(self._queue) >= self.queue_limit or self._overflow_count() or self._refilling
+        ):
             # Keep FIFO order: once anything is on disk, newer payloads queue behind it.
             self._spill(payload)
             if logged:
@@ -318,11 +323,11 @@ class HaroForwarder:
 
     def _overflow_count(self) -> int:
         on_disk = self._overflow.pending_count if self._overflow is not None else 0
-        return on_disk + len(self._overflow_buffer)
+        return on_disk + self._overflow_inflight + len(self._overflow_buffer)
 
     def _overflow_bytes(self) -> int:
         on_disk = self._overflow.pending_bytes if self._overflow is not None else 0
-        return on_disk + self._overflow_buffer_bytes
+        return on_disk + self._overflow_inflight_bytes + self._overflow_buffer_bytes
 
     async def _load_overflow(self) -> None:
         if self._overflow is None:
@@ -342,6 +347,9 @@ class HaroForwarder:
         size = self._overflow_buffer_bytes
         self._overflow_buffer = []
         self._overflow_buffer_bytes = 0
+        # Count lines being written so new payloads keep queueing behind them meanwhile.
+        self._overflow_inflight += len(lines)
+        self._overflow_inflight_bytes += size
         try:
             await self._overflow.async_append(lines)
         except Exception as e:
@@ -349,6 +357,9 @@ class HaroForwarder:
             self._overflow_buffer = lines + self._overflow_buffer
             self._overflow_buffer_bytes += size
             return
+        finally:
+            self._overflow_inflight -= len(lines)
+            self._overflow_inflight_bytes -= size
         self._last_disk_write = dt_util.utcnow()
 
     async def _refill_from_overflow(self) -> None:
@@ -357,7 +368,13 @@ class HaroForwarder:
         await self._write_overflow_once()
         if self._overflow_buffer:
             return
-        for payload in await self._overflow.async_read(self.queue_limit - len(self._queue)):
+        # Payloads arriving while the read is in flight must queue behind what it returns.
+        self._refilling = True
+        try:
+            payloads = await self._overflow.async_read(self.queue_limit - len(self._queue))
+        finally:
+            self._refilling = False
+        for payload in payloads:
             self._queue.append(QueuedPayload(payload))
         if not self._overflow_count():
             self._spilling = False

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -671,3 +672,103 @@ async def test_forwarder_refreshes_subscription_when_haeo_entry_updates() -> Non
     assert unsubscribed[0] == {"sensor.soc"}
     assert forwarder.entity_ids == {"sensor.soc", "sensor.added"}
     assert any(item.payload["entity_id"] == "sensor.added" for item in forwarder._queue)
+
+
+class StorageHass(FakeHass):
+    """FakeHass with a real config directory so the forwarder can create disk storage."""
+
+    def __init__(self, root: Any) -> None:
+        self.config = type("Config", (), {"path": lambda _self, *parts: str(root.joinpath(*parts))})()
+
+    async def async_add_executor_job(self, target: Any, *args: Any) -> Any:
+        return target(*args)
+
+
+def storage_entry(queue_limit: int, **data: Any) -> Any:
+    return type(
+        "Entry",
+        (),
+        {
+            "entry_id": "haro-entry",
+            "data": {"extra_entity_ids": ["sensor.energy"], "queue_limit": queue_limit, "batch_size": 2, **data},
+            "options": {},
+        },
+    )()
+
+
+async def test_full_queue_spills_to_disk_instead_of_dropping(tmp_path: Any) -> None:
+    client = FakeClient()
+    forwarder = HaroForwarder(StorageHass(tmp_path), storage_entry(2), client)  # type: ignore[arg-type]
+    payloads = [{"entity_id": f"sensor.{index}"} for index in range(7)]
+
+    for item in payloads:
+        forwarder._append(item)
+    await forwarder._sync_log_once()
+
+    diagnostics = forwarder.diagnostics()
+    assert diagnostics["queued"] == 2
+    assert diagnostics["overflow"] == 5
+    assert diagnostics["dropped"] == 0
+
+    while forwarder._queue or forwarder._overflow_count():
+        await forwarder._refill_from_overflow()
+        await forwarder._flush_once()
+
+    assert client.states == payloads
+    assert forwarder.diagnostics()["overflow"] == 0
+    assert forwarder.diagnostics()["overflow_bytes"] == 0
+
+
+async def test_new_states_queue_behind_spilled_ones(tmp_path: Any) -> None:
+    client = FakeClient()
+    forwarder = HaroForwarder(StorageHass(tmp_path), storage_entry(2), client)  # type: ignore[arg-type]
+    for index in range(4):
+        forwarder._append({"entity_id": f"sensor.{index}"})
+
+    await forwarder._flush_once()
+    forwarder._append({"entity_id": "sensor.late"})
+    while forwarder._queue or forwarder._overflow_count():
+        await forwarder._refill_from_overflow()
+        await forwarder._flush_once()
+
+    assert [item["entity_id"] for item in client.states] == [
+        "sensor.0",
+        "sensor.1",
+        "sensor.2",
+        "sensor.3",
+        "sensor.late",
+    ]
+
+
+async def test_drops_only_once_disk_spill_is_full(tmp_path: Any) -> None:
+    item = {"entity_id": "sensor.energy"}
+    line_bytes = len(json.dumps(item, separators=(",", ":"))) + 1
+    entry = storage_entry(1, overflow_limit_bytes=2 * line_bytes)
+    forwarder = HaroForwarder(StorageHass(tmp_path), entry, FakeClient())  # type: ignore[arg-type]
+
+    for _ in range(5):
+        forwarder._append(dict(item))
+
+    diagnostics = forwarder.diagnostics()
+    assert diagnostics["queued"] == 1
+    assert diagnostics["overflow"] == 2
+    assert diagnostics["dropped"] == 2
+
+
+async def test_spilled_states_survive_restart(tmp_path: Any) -> None:
+    first = HaroForwarder(StorageHass(tmp_path), storage_entry(1), FakeClient())  # type: ignore[arg-type]
+    for index in range(3):
+        first._append({"entity_id": f"sensor.{index}"})
+    await first._sync_log_once()
+
+    client = FakeClient()
+    with patch("custom_components.haro.event_forwarder.async_track_state_change_event", lambda *args: lambda: None):
+        restarted = HaroForwarder(StorageHass(tmp_path), storage_entry(1), client)  # type: ignore[arg-type]
+        restarted.entity_ids = set()
+        await restarted._restore_logged_queue()
+        await restarted._load_overflow()
+    while restarted._queue or restarted._overflow_count():
+        await restarted._refill_from_overflow()
+        await restarted._flush_once()
+
+    assert [item["entity_id"] for item in client.states] == ["sensor.0", "sensor.1", "sensor.2"]

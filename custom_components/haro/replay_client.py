@@ -80,6 +80,7 @@ class ReplayWebSocketClient:
     haeo_entry_id: str
     connect_fn: ConnectFn | None = None
     config_state_timeout: float = 30.0
+    ack_timeout: float = 30.0
     stats: ReplayClientStats = field(default_factory=ReplayClientStats)
     _ws: Any | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -119,9 +120,10 @@ class ReplayWebSocketClient:
             batch_id = uuid4().hex
             for attempt in range(2):
                 try:
-                    return await self._send_once(batch_id, states)
+                    async with asyncio.timeout(self.ack_timeout):
+                        return await self._send_once(batch_id, states)
                 except Exception as e:
-                    self.stats.last_error = str(e)
+                    self.stats.last_error = str(e) or type(e).__name__
                     self.stats.status_code = None
                     await self.close()
                     if attempt > 0:
@@ -159,9 +161,10 @@ class ReplayWebSocketClient:
         async with self._lock:
             for attempt in range(2):
                 try:
-                    return await self._send_config_once(event)
+                    async with asyncio.timeout(self.ack_timeout):
+                        return await self._send_config_once(event)
                 except Exception as e:
-                    self.stats.last_error = str(e)
+                    self.stats.last_error = str(e) or type(e).__name__
                     self.stats.status_code = None
                     await self.close()
                     if attempt > 0:

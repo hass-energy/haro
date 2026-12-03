@@ -94,6 +94,7 @@ def _backlog_attributes(runtime: Any) -> dict[str, Any]:
     return {
         "queue_limit": diagnostics.get("queue_limit"),
         "persisted": diagnostics.get("persisted"),
+        "overflow": diagnostics.get("overflow"),
         "dropped": diagnostics.get("dropped"),
         "received": diagnostics.get("received"),
         "last_state_change": diagnostics.get("last_state_change"),

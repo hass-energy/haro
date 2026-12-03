@@ -285,3 +285,38 @@ async def test_default_connection_closes_its_session_with_the_socket(monkeypatch
 
     assert session.ws.closed
     assert session.closed
+
+
+async def test_state_upload_times_out_when_replay_never_acks() -> None:
+    sockets = [FakeWebSocket(hang=True), FakeWebSocket(hang=True)]
+
+    async def connect(_url: str, _headers: dict[str, str]) -> FakeWebSocket:
+        return sockets.pop(0)
+
+    client = ReplayWebSocketClient(
+        "wss://replay", "token", "site-1", "haeo-entry", connect_fn=connect, ack_timeout=0.01
+    )
+
+    with pytest.raises(TimeoutError):
+        await client.send_states([{"entity_id": "sensor.one"}])
+
+    assert sockets == []
+    assert client.stats.reconnects == 1
+    assert client.stats.last_error == "TimeoutError"
+
+
+async def test_config_event_times_out_when_replay_never_acks() -> None:
+    sockets = [FakeWebSocket(hang=True), FakeWebSocket(hang=True)]
+
+    async def connect(_url: str, _headers: dict[str, str]) -> FakeWebSocket:
+        return sockets.pop(0)
+
+    client = ReplayWebSocketClient(
+        "wss://replay", "token", "site-1", "haeo-entry", connect_fn=connect, ack_timeout=0.01
+    )
+
+    with pytest.raises(TimeoutError):
+        await client.send_config_event({"type": "config_patch", "id": "event-1"})
+
+    assert sockets == []
+    assert client.stats.reconnects == 1

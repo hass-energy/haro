@@ -60,6 +60,7 @@ class FakeForwarder:
             "dropped": 0,
             "queue_limit": 10_000,
             "persisted": 1,
+            "overflow": 0,
             "last_state_change": "2026-01-01T00:00:01+00:00",
             "last_disk_write": "2026-01-01T00:00:02+00:00",
             "backoff_seconds": 0.0,
@@ -205,6 +206,7 @@ def test_backlog_sensor_shows_depth_with_backlog_attributes() -> None:
     assert sensor.extra_state_attributes == {
         "queue_limit": 10_000,
         "persisted": 1,
+        "overflow": 0,
         "dropped": 0,
         "received": 3,
         "last_state_change": "2026-01-01T00:00:01+00:00",

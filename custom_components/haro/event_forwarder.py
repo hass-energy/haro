@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import secrets
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -19,16 +21,21 @@ from .const import (
     CONF_EXTRA_ENTITY_IDS,
     CONF_FLUSH_INTERVAL,
     CONF_HAEO_CONFIG_ENTRY_ID,
+    CONF_OVERFLOW_LIMIT_BYTES,
     CONF_QUEUE_LIMIT,
     DEFAULT_BATCH_SIZE,
     DEFAULT_FLUSH_INTERVAL,
     DEFAULT_LOG_SYNC_INTERVAL,
     DEFAULT_MAX_BACKOFF,
+    DEFAULT_OVERFLOW_LIMIT_BYTES,
     DEFAULT_QUEUE_LIMIT,
+    OVERFLOW_WRITE_BATCH,
 )
 from .haeo_inputs import entity_ids_from_haeo_entry
-from .queue_log import QueueLog
+from .queue_log import OverflowLog, QueueLog
 from .replay_client import ReplayClient, StatePayload
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -146,6 +153,7 @@ class HaroForwarder:
         client: ReplayClient,
         queue_log: Any | None = None,
         on_replay_recovered: Callable[[], Awaitable[None]] | None = None,
+        overflow_log: Any | None = None,
     ) -> None:
         self.hass = hass
         self.entry = entry
@@ -153,6 +161,7 @@ class HaroForwarder:
         self.batch_size = int(entry.data.get(CONF_BATCH_SIZE, DEFAULT_BATCH_SIZE))
         self.flush_interval = float(entry.data.get(CONF_FLUSH_INTERVAL, DEFAULT_FLUSH_INTERVAL))
         self.queue_limit = int(entry.data.get(CONF_QUEUE_LIMIT, DEFAULT_QUEUE_LIMIT))
+        self.overflow_limit_bytes = int(entry.data.get(CONF_OVERFLOW_LIMIT_BYTES, DEFAULT_OVERFLOW_LIMIT_BYTES))
         self.log_sync_interval = DEFAULT_LOG_SYNC_INTERVAL
         self._backoff = Backoff(self.flush_interval, DEFAULT_MAX_BACKOFF)
         self.haeo_config_entry_id = entry.data.get(CONF_HAEO_CONFIG_ENTRY_ID)
@@ -162,6 +171,11 @@ class HaroForwarder:
         self._log = queue_log if queue_log is not None else self._default_queue_log()
         self._log_has_content = False
         self._log_drifted = False
+        self._overflow = overflow_log if overflow_log is not None else self._default_overflow_log()
+        self._overflow_buffer: list[str] = []
+        self._overflow_buffer_bytes = 0
+        self._spilling = False
+        self._dropping = False
         self._task: asyncio.Task[None] | None = None
         self._log_task: asyncio.Task[None] | None = None
         self._unsub_state_changes: Any | None = None
@@ -172,19 +186,28 @@ class HaroForwarder:
         self._last_state_change: datetime | None = None
         self._last_disk_write: datetime | None = None
 
-    def _default_queue_log(self) -> QueueLog | None:
+    def _storage_entry_id(self) -> str | None:
         entry_id = getattr(self.entry, "entry_id", None)
         config = getattr(self.hass, "config", None)
         if entry_id is None or config is None or not hasattr(config, "path"):
             return None
         if not hasattr(self.hass, "async_add_executor_job"):
             return None
-        return QueueLog(self.hass, str(entry_id))
+        return str(entry_id)
+
+    def _default_queue_log(self) -> QueueLog | None:
+        entry_id = self._storage_entry_id()
+        return None if entry_id is None else QueueLog(self.hass, entry_id)
+
+    def _default_overflow_log(self) -> OverflowLog | None:
+        entry_id = self._storage_entry_id()
+        return None if entry_id is None else OverflowLog(self.hass, entry_id)
 
     async def async_start(self) -> None:
         """Start forwarding."""
         self._stopped.clear()
         await self._restore_logged_queue()
+        await self._load_overflow()
         await self._enqueue_current_states()
         self._subscribe()
         self._subscribe_haeo_updates()
@@ -218,6 +241,8 @@ class HaroForwarder:
             "sent": self.stats.sent,
             "dropped": self.stats.dropped,
             "queue_limit": self.queue_limit,
+            "overflow": self._overflow_count(),
+            "overflow_bytes": self._overflow_bytes(),
             "persisted": sum(1 for item in self._queue if item.persisted),
             "last_state_change": _local_iso(self._last_state_change),
             "last_disk_write": _local_iso(self._last_disk_write),
@@ -254,11 +279,90 @@ class HaroForwarder:
                 self._append(payload)
 
     def _append(self, payload: StatePayload, *, logged: bool = False) -> None:
+        if self._overflow is not None and (len(self._queue) >= self.queue_limit or self._overflow_count()):
+            # Keep FIFO order: once anything is on disk, newer payloads queue behind it.
+            self._spill(payload)
+            if logged:
+                self._log_drifted = True
+            return
         while len(self._queue) >= self.queue_limit:
             self._queue.popleft()
-            self.stats.dropped += 1
+            self._record_drop()
             self._log_drifted = True
         self._queue.append(QueuedPayload(payload, logged))
+
+    def _spill(self, payload: StatePayload) -> None:
+        line = json.dumps(payload, separators=(",", ":"))
+        size = len(line.encode("utf-8")) + 1
+        if self._overflow_bytes() + size > self.overflow_limit_bytes:
+            self._record_drop()
+            return
+        if not self._spilling:
+            self._spilling = True
+            _LOGGER.warning(
+                "HARO queue is full (%s states); spilling new states to disk until Replay catches up",
+                self.queue_limit,
+            )
+        self._overflow_buffer.append(line)
+        self._overflow_buffer_bytes += size
+
+    def _record_drop(self) -> None:
+        self.stats.dropped += 1
+        if not self._dropping:
+            self._dropping = True
+            _LOGGER.warning(
+                "HARO is dropping states: queue (%s states) and disk spill (%s bytes) are full",
+                self.queue_limit,
+                self.overflow_limit_bytes,
+            )
+
+    def _overflow_count(self) -> int:
+        on_disk = self._overflow.pending_count if self._overflow is not None else 0
+        return on_disk + len(self._overflow_buffer)
+
+    def _overflow_bytes(self) -> int:
+        on_disk = self._overflow.pending_bytes if self._overflow is not None else 0
+        return on_disk + self._overflow_buffer_bytes
+
+    async def _load_overflow(self) -> None:
+        if self._overflow is None:
+            return
+        try:
+            await self._overflow.async_load()
+        except Exception as e:
+            self.stats.last_error = str(e)
+            return
+        if self._overflow.pending_count:
+            self._spilling = True
+
+    async def _write_overflow_once(self) -> None:
+        if self._overflow is None or not self._overflow_buffer:
+            return
+        lines = self._overflow_buffer
+        size = self._overflow_buffer_bytes
+        self._overflow_buffer = []
+        self._overflow_buffer_bytes = 0
+        try:
+            await self._overflow.async_append(lines)
+        except Exception as e:
+            self.stats.last_error = str(e)
+            self._overflow_buffer = lines + self._overflow_buffer
+            self._overflow_buffer_bytes += size
+            return
+        self._last_disk_write = dt_util.utcnow()
+
+    async def _refill_from_overflow(self) -> None:
+        if self._overflow is None or len(self._queue) >= self.batch_size or not self._overflow_count():
+            return
+        await self._write_overflow_once()
+        if self._overflow_buffer:
+            return
+        for payload in await self._overflow.async_read(self.queue_limit - len(self._queue)):
+            self._queue.append(QueuedPayload(payload))
+        if not self._overflow_count():
+            self._spilling = False
+            self._dropping = False
+            _LOGGER.info("HARO disk spill drained; Replay has caught up")
 
     def _subscribe(self) -> None:
         self._unsubscribe_state_changes()
@@ -309,7 +413,10 @@ class HaroForwarder:
     async def _run(self) -> None:
         while not self._stopped.is_set():
             await asyncio.sleep(self.flush_interval)
+            if len(self._overflow_buffer) >= OVERFLOW_WRITE_BATCH:
+                await self._write_overflow_once()
             try:
+                await self._refill_from_overflow()
                 await self._flush_once()
             except asyncio.CancelledError:
                 raise
@@ -338,6 +445,7 @@ class HaroForwarder:
             self._append(payload, logged=True)
 
     async def _sync_log_once(self) -> None:
+        await self._write_overflow_once()
         if self._log is None:
             return
         if self._log_drifted and self._queue:

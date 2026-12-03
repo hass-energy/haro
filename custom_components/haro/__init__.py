@@ -28,7 +28,7 @@ from .const import (
     REPLAY_URL_LOG_ONLY,
 )
 from .event_forwarder import HaroForwarder
-from .queue_log import QueueLog
+from .queue_log import OverflowLog, QueueLog
 from .replay_client import ReplayClient, replay_client_from_config
 
 if TYPE_CHECKING:
@@ -248,6 +248,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove HARO queue storage for an entry."""
     await QueueLog(hass, entry.entry_id).async_remove()
+    await OverflowLog(hass, entry.entry_id).async_remove()
     await ConfigEventQueue(hass, entry.entry_id).async_remove()
 
 

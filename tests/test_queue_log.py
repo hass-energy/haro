@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from custom_components.haro.queue_log import QueueLog
+from custom_components.haro.queue_log import OverflowLog, QueueLog
 
 
 class FakeConfig:
@@ -80,3 +81,42 @@ async def test_remove_unlinks_file(tmp_path: Path) -> None:
     await log.async_remove()
 
     assert not log.path.exists()
+
+
+async def test_overflow_reads_back_in_order_across_partial_reads(tmp_path: Path) -> None:
+    overflow = OverflowLog(FakeHass(tmp_path), "entry-1")  # type: ignore[arg-type]
+    payloads = [payload(f"sensor.{index}") for index in range(5)]
+    await overflow.async_append([json.dumps(item) for item in payloads[:3]])
+    await overflow.async_append([json.dumps(item) for item in payloads[3:]])
+
+    assert overflow.pending_count == 5
+    assert await overflow.async_read(2) == payloads[:2]
+    assert overflow.pending_count == 3
+    assert await overflow.async_read(10) == payloads[2:]
+    assert overflow.pending_count == 0
+    assert overflow.pending_bytes == 0
+    assert overflow.path.read_bytes() == b""
+
+
+async def test_overflow_counts_payloads_left_by_previous_run_and_skips_torn_line(tmp_path: Path) -> None:
+    first = OverflowLog(FakeHass(tmp_path), "entry-1")  # type: ignore[arg-type]
+    await first.async_append([json.dumps(payload("sensor.one")), json.dumps(payload("sensor.two"))])
+    with first.path.open("a", encoding="utf-8") as file:
+        file.write('{"entity_id": "sensor.torn"')
+
+    restarted = OverflowLog(FakeHass(tmp_path), "entry-1")  # type: ignore[arg-type]
+    await restarted.async_load()
+
+    assert restarted.pending_count == 2
+    assert await restarted.async_read(10) == [payload("sensor.one"), payload("sensor.two")]
+    assert restarted.pending_count == 0
+
+
+async def test_overflow_remove_deletes_file(tmp_path: Path) -> None:
+    overflow = OverflowLog(FakeHass(tmp_path), "entry-1")  # type: ignore[arg-type]
+    await overflow.async_append([json.dumps(payload("sensor.one"))])
+
+    await overflow.async_remove()
+
+    assert not overflow.path.exists()
+    assert overflow.pending_count == 0

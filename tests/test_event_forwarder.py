@@ -772,3 +772,62 @@ async def test_spilled_states_survive_restart(tmp_path: Any) -> None:
         await restarted._flush_once()
 
     assert [item["entity_id"] for item in client.states] == ["sensor.0", "sensor.1", "sensor.2"]
+
+
+class SlowOverflowLog:
+    """Overflow store whose reads and writes wait until released."""
+
+    def __init__(self, pending: list[dict[str, Any]]) -> None:
+        self.pending = list(pending)
+        self.pending_count = len(pending)
+        self.pending_bytes = 0
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def async_load(self) -> None:
+        return None
+
+    async def async_append(self, lines: list[str]) -> None:
+        self.started.set()
+        await self.release.wait()
+        self.pending.extend(json.loads(line) for line in lines)
+        self.pending_count = len(self.pending)
+
+    async def async_read(self, limit: int) -> list[dict[str, Any]]:
+        self.started.set()
+        await self.release.wait()
+        read, self.pending = self.pending[:limit], self.pending[limit:]
+        self.pending_count = len(self.pending)
+        return read
+
+
+async def test_states_arriving_during_overflow_read_queue_behind_it() -> None:
+    overflow = SlowOverflowLog([{"entity_id": "sensor.old"}])
+    forwarder = HaroForwarder(FakeHass(), storage_entry(10), FakeClient(), overflow_log=overflow)  # type: ignore[arg-type]
+
+    refill = asyncio.create_task(forwarder._refill_from_overflow())
+    await overflow.started.wait()
+    overflow.pending_count = 0  # the read has already consumed the line on disk
+    forwarder._append({"entity_id": "sensor.new"})
+    overflow.release.set()
+    await refill
+    await forwarder._refill_from_overflow()
+
+    assert [item.payload["entity_id"] for item in forwarder._queue] == ["sensor.old", "sensor.new"]
+
+
+async def test_states_arriving_during_overflow_write_queue_behind_it() -> None:
+    overflow = SlowOverflowLog([])
+    forwarder = HaroForwarder(FakeHass(), storage_entry(1), FakeClient(), overflow_log=overflow)  # type: ignore[arg-type]
+    forwarder._append({"entity_id": "sensor.0"})
+    forwarder._append({"entity_id": "sensor.1"})
+    forwarder._queue.clear()
+
+    write = asyncio.create_task(forwarder._write_overflow_once())
+    await overflow.started.wait()
+    forwarder._append({"entity_id": "sensor.2"})
+    overflow.release.set()
+    await write
+
+    assert not forwarder._queue
+    assert forwarder.diagnostics()["overflow"] == 2
